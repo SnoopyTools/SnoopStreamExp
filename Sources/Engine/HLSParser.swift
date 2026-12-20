@@ -42,7 +42,7 @@ enum HLSParser {
         let method = (attrs["METHOD"] ?? "NONE").uppercased()
         guard method != "NONE" else { return d }
         let format = (attrs["KEYFORMAT"] ?? "identity").lowercased()
-        if format.contains("streamingkeydelivery") || (attrs["URI"] ?? "").hasPrefix("skd://") {
+        if format.contains("streamingkeydelivery") || (attrs["URI"] ?? "").lowercased().hasPrefix("skd://") {
             d.systems.append("FairPlay")
         } else if format.contains("edef8ba9") {
             d.systems.append("Widevine")
@@ -55,6 +55,22 @@ enum HLSParser {
         }
         if let kid = attrs["KEYID"], !kid.isEmpty { d.keyIDs.append(kid) }
         return d
+    }
+
+    /// Structured key reference for a segment.
+    private static func keyRef(_ attrs: [String: String], base: URL) -> KeyRef {
+        let method = (attrs["METHOD"] ?? "NONE").uppercased()
+        let format = (attrs["KEYFORMAT"] ?? "identity").lowercased()
+        var uri: URL?
+        if let u = attrs["URI"], !u.lowercased().hasPrefix("skd://") {
+            uri = resolve(u, base: base)
+        }
+        var iv: Data?
+        if let hex = attrs["IV"] {
+            let h = hex.hasPrefix("0x") || hex.hasPrefix("0X") ? String(hex.dropFirst(2)) : hex
+            iv = Data(hexString: h)
+        }
+        return KeyRef(uri: uri, method: method, format: format, iv: iv, keyID: attrs["KEYID"])
     }
 
     // MARK: - Master playlist
@@ -168,6 +184,7 @@ enum HLSParser {
     struct MediaPlaylist {
         var initPiece: Piece?
         var pieces: [Piece] = []
+        var keys: [KeyRef] = []
         var drm = DRMInfo()
         var isLive = true
         var duration: Double = 0
@@ -200,13 +217,34 @@ enum HLSParser {
         var lastEnd: [String: Int64] = [:]
         var endList = false
         var vod = false
+        var seq: Int64 = 0
+        var currentKeyIndex: Int? = nil
+
         for line in lines(text) {
-            if line.hasPrefix("#EXT-X-KEY:") {
-                out.drm.merge(drm(fromKey: attributes(String(line.dropFirst("#EXT-X-KEY:".count)))))
+            if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
+                seq = Int64(line.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+            } else if line.hasPrefix("#EXT-X-KEY:") {
+                let a = attributes(String(line.dropFirst("#EXT-X-KEY:".count)))
+                out.drm.merge(drm(fromKey: a))
+                let ref = keyRef(a, base: base)
+                if ref.method == "NONE" {
+                    currentKeyIndex = nil
+                } else {
+                    if out.keys.last != ref { out.keys.append(ref) }
+                    currentKeyIndex = out.keys.count - 1
+                }
+            } else if line.hasPrefix("#EXT-X-SESSION-KEY:") {
+                let a = attributes(String(line.dropFirst("#EXT-X-SESSION-KEY:".count)))
+                out.drm.merge(drm(fromKey: a))
+                let ref = keyRef(a, base: base)
+                if ref.method != "NONE", out.keys.last != ref { out.keys.append(ref) }
             } else if line.hasPrefix("#EXT-X-MAP:") {
                 let a = attributes(String(line.dropFirst("#EXT-X-MAP:".count)))
                 if let uri = a["URI"], let u = resolve(uri, base: base) {
-                    out.initPiece = Piece(url: u, range: a["BYTERANGE"].flatMap { byteRange($0, after: 0) })
+                    out.initPiece = Piece(url: u,
+                                          range: a["BYTERANGE"].flatMap { byteRange($0, after: 0) },
+                                          sequence: seq,
+                                          keyIndex: currentKeyIndex)
                 }
             } else if line.hasPrefix("#EXTINF:") {
                 let v = line.dropFirst("#EXTINF:".count).split(separator: ",").first.map(String.init) ?? ""
@@ -227,8 +265,9 @@ enum HLSParser {
                     range = start...(start + len - 1)
                 }
                 if let r = range { lastEnd[u.absoluteString] = r.upperBound + 1 }
-                out.pieces.append(Piece(url: u, range: range))
+                out.pieces.append(Piece(url: u, range: range, sequence: seq, keyIndex: currentKeyIndex))
                 pendingRange = nil
+                seq += 1
             }
         }
         out.isLive = !(endList || vod)
