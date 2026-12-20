@@ -1,4 +1,33 @@
+import CryptoKit
 import Foundation
+
+enum AES128 {
+    /// Decrypt an HLS AES-128 MPEG-TS payload. `iv` must be 16 bytes.
+    static func decryptTS(_ data: Data, key: Data, iv: Data) throws -> Data {
+        let packetSize = 188
+        guard data.count % packetSize == 0 else { throw SnoopError("TS size isn't a multiple of 188") }
+        guard key.count == 16, iv.count == 16 else { throw SnoopError("Bad AES key/IV size") }
+        let symKey = SymmetricKey(data: key)
+        var out = Data(capacity: data.count)
+        var offset = 0
+        while offset < data.count {
+            let header = data.subdata(in: offset..<offset + 4)
+            let payload = data.subdata(in: offset + 4..<offset + packetSize)
+            let box = try AES._CBC.decrypt(payload, using: symKey, iv: AES._CBC.IV(iv))
+            out.append(header)
+            out.append(box)
+            offset += packetSize
+        }
+        return out
+    }
+
+    static func sequenceIV(_ seq: Int64) -> Data {
+        var v = seq.bigEndian
+        var d = Data(count: 16 - MemoryLayout<Int64>.size)
+        withUnsafeBytes(of: &v) { d.append(contentsOf: $0) }
+        return d
+    }
+}
 
 enum Downloader {
     /// True if an MP4 init piece says its samples are encrypted (CENC / cbcs / FairPlay).
@@ -10,8 +39,20 @@ enum Downloader {
     }
 
     /// Downloads pieces in parallel and appends them to `handle` in order.
-    static func fetchAll(_ pieces: [Piece], _ ctx: RequestContext, into handle: FileHandle, parallel: Int = 6,
+    static func fetchAll(_ pieces: [Piece], keys: [KeyRef], _ ctx: RequestContext,
+                         into handle: FileHandle, parallel: Int = 6,
                          onWritten: @escaping @Sendable (Int64) -> Void) async throws {
+        // Fetch each AES-128 key once, up front.
+        var keyBytes: [Int: Data] = [:]
+        for (i, k) in keys.enumerated() where k.method == "AES-128" && k.format == "identity" {
+            guard let uri = k.uri else { throw SnoopError("AES-128 key has no URI") }
+            let (data, resp) = try await Net.fetch(uri, ctx)
+            guard (200..<300).contains(resp.statusCode), data.count == 16 else {
+                throw SnoopError("Key request failed (HTTP \(resp.statusCode), \(data.count) bytes)")
+            }
+            keyBytes[i] = data
+        }
+
         var next = 0
         var writeIndex = 0
         var inFlight = 0
@@ -21,7 +62,20 @@ enum Downloader {
                 while next < pieces.count && inFlight < parallel && next - writeIndex < parallel * 4 {
                     let i = next
                     let p = pieces[i]
-                    group.addTask { (i, try await Net.piece(p.url, ctx, range: p.range)) }
+                    let keysCopy = keys
+                    let kb = keyBytes
+                    group.addTask {
+                        var data = try await Net.piece(p.url, ctx, range: p.range)
+                        if let ki = p.keyIndex, ki < keysCopy.count {
+                            let ref = keysCopy[ki]
+                            if ref.method == "AES-128" && ref.format == "identity" {
+                                guard let key = kb[ki] else { throw SnoopError("Missing key for piece \(i)") }
+                                let iv = ref.iv ?? AES128.sequenceIV(p.sequence)
+                                data = try AES128.decryptTS(data, key: key, iv: iv)
+                            }
+                        }
+                        return (i, data)
+                    }
                     next += 1
                     inFlight += 1
                 }
