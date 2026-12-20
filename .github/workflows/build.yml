@@ -1,0 +1,112 @@
+name: Build IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  FFMPEG_TAG: n8.1.4
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: brew install xcodegen
+
+      # A tiny FFmpeg (LGPL) that only copies MPEG-TS / MP4 streams into MP4 - no encoders, no network.
+      - name: Cache FFmpeg
+        id: ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: FFmpegBuild/ffmpeg-ios
+          key: snoopstream-ffmpeg-ios-${{ env.FFMPEG_TAG }}-v1
+
+      - name: Build FFmpeg for iOS
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          mkdir -p FFmpegBuild && cd FFmpegBuild
+          git clone -q --depth 1 -b "$FFMPEG_TAG" https://github.com/FFmpeg/FFmpeg.git src
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          CC=$(xcrun --sdk iphoneos -f clang)
+          cd src
+          ./configure --prefix="$PWD/../ffmpeg-ios" \
+            --enable-cross-compile --target-os=darwin --arch=arm64 \
+            --cc="$CC" --sysroot="$SDK" \
+            --extra-cflags="-arch arm64 -mios-version-min=16.0" \
+            --extra-ldflags="-arch arm64 -mios-version-min=16.0" \
+            --enable-static --disable-shared --enable-pic \
+            --disable-programs --disable-doc --disable-debug \
+            --disable-everything --disable-network \
+            --disable-avdevice --disable-avfilter --disable-swscale \
+            --disable-audiotoolbox --disable-videotoolbox --disable-coreimage --disable-metal \
+            --disable-lzma --disable-xlib --disable-sdl2 \
+            --enable-protocol=file \
+            --enable-demuxer=mpegts,mov,aac,mp3,ac3,eac3 \
+            --enable-muxer=mp4,mov,ipod \
+            --enable-parser=h264,hevc,aac,aac_latm,ac3,mpegaudio,av1,vp9,opus \
+            --enable-decoder=h264,hevc,aac,aac_latm,mp3 \
+            --enable-bsf=aac_adtstoasc,extract_extradata,h264_mp4toannexb,hevc_mp4toannexb \
+            || { tail -40 ffbuild/config.log; exit 1; }
+          make -j "$(sysctl -n hw.ncpu)" > ../make.log 2>&1 || { tail -60 ../make.log; exit 1; }
+          make install > /dev/null
+          ls -la ../ffmpeg-ios/lib
+
+      - name: Link FFmpeg into Vendor
+        run: |
+          mkdir -p Vendor
+          rm -rf Vendor/ffmpeg-ios
+          cp -R FFmpegBuild/ffmpeg-ios Vendor/ffmpeg-ios
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project SnoopStream.xcodeproj \
+            -scheme SnoopStream \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee build.log | grep -E "error:|BUILD (SUCCEEDED|FAILED)"
+          test -d build/Build/Products/Release-iphoneos/SnoopStream.app
+
+      - name: Show errors
+        if: failure()
+        run: |
+          grep -n "error:" build.log | head -60 || true
+          tail -80 build.log || true
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/SnoopStream.app Payload/
+          zip -qry SnoopStream.ipa Payload
+          ls -la SnoopStream.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SnoopStream
+          path: SnoopStream.ipa
+
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: SnoopStream build ${{ github.run_number }}
+          body: |
+            Unsigned SnoopStream.ipa built from ${{ github.sha }}. Install with LiveContainer, Sideloadly or AltStore (they sign it).
+          files: SnoopStream.ipa
+          make_latest: true
