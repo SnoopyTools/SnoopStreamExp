@@ -17,7 +17,6 @@ final class StreamJob: ObservableObject, Identifiable {
     let video: Track?
     let audios: [Track]
     let subtitles: [Track]
-    let experimentalRawCapture: Bool
 
     @Published var state: State = .queued
     @Published var progress: Double = 0
@@ -30,15 +29,13 @@ final class StreamJob: ObservableObject, Identifiable {
         return p
     }()
 
-    init(title: String, ctx: RequestContext, format: String, video: Track?, audios: [Track], subtitles: [Track],
-         experimentalRawCapture: Bool = false) {
+    init(title: String, ctx: RequestContext, format: String, video: Track?, audios: [Track], subtitles: [Track]) {
         self.title = title
         self.ctx = ctx
         self.format = format
         self.video = video
         self.audios = audios
         self.subtitles = subtitles
-        self.experimentalRawCapture = experimentalRawCapture
     }
 
     deinit { cancelFlag.deallocate() }
@@ -118,7 +115,7 @@ final class DownloadManager: ObservableObject {
     func refreshFiles() {
         let urls = (try? FileManager.default.contentsOfDirectory(at: Self.documents, includingPropertiesForKeys: [.contentModificationDateKey],
                                                                   options: [.skipsHiddenFiles])) ?? []
-        files = urls.filter { ["mp4", "m4a", "bin"].contains($0.pathExtension.lowercased()) }.sorted {
+        files = urls.filter { ["mp4", "m4a"].contains($0.pathExtension.lowercased()) }.sorted {
             let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
             return a > b
@@ -162,6 +159,14 @@ final class DownloadManager: ObservableObject {
         return "This stream is encrypted\(what.isEmpty ? "" : " (\(what))"). SnoopStream only saves unencrypted streams."
     }
 
+    /// Only AES-128 HLS with identity key format can be decrypted on iOS.
+    static func capError(_ drm: DRMInfo, keys: [KeyRef]) -> String? {
+        guard drm.isProtected else { return nil }
+        let aes = !keys.isEmpty && keys.allSatisfy { $0.method == "AES-128" && $0.format == "identity" && $0.uri != nil }
+        if aes { return nil }
+        return protectedMessage(drm)
+    }
+
     // MARK: - One job
 
     private func run(_ job: StreamJob) async {
@@ -176,59 +181,19 @@ final class DownloadManager: ObservableObject {
             try fm.createDirectory(at: work, withIntermediateDirectories: true)
             let ctx = job.ctx
 
-            // Experimental mode stores the fetched encrypted/live media bytes as opaque diagnostic
-            // files. It does not request keys, decrypt media, or claim the result is playable.
-            if job.experimentalRawCapture {
-                let selected = [job.video].compactMap { $0 } + job.audios
-                guard !selected.isEmpty else { throw SnoopError("No video or audio track selected.") }
-                var outputs: [URL] = []
-                for (index, track) in selected.enumerated() {
-                    let output = Self.documents.appendingPathComponent(
-                        Self.safeName(job.title) + ".track\(index).bin"
-                    )
-                    var data = Data()
-                    var initPiece: Piece?
-                    var pieces: [Piece] = []
-                    switch track.source {
-                    case .hls(let playlist):
-                        let media = try await HLSParser.media(playlist, ctx)
-                        initPiece = media.initPiece
-                        pieces = media.pieces
-                    case .pieces(let initial, let listed):
-                        initPiece = initial
-                        pieces = listed
-                    }
-                    if let initial = initPiece {
-                        data.append(try await Net.piece(initial.url, ctx, range: initial.range))
-                    }
-                    for piece in pieces {
-                        try Task.checkCancellation()
-                        data.append(try await Net.piece(piece.url, ctx, range: piece.range))
-                    }
-                    try data.write(to: output, options: .atomic)
-                    outputs.append(output)
-                    job.progress = Double(index + 1) / Double(selected.count)
-                    job.detail = "Captured opaque media data for track \(index + 1)/\(selected.count)"
-                }
-                guard let first = outputs.first else { throw SnoopError("No media segments were available.") }
-                job.state = .done(first)
-                job.detail = "Experimental capture complete. Raw encrypted/live data; not decrypted or guaranteed playable."
-                return
-            }
-
-            // 1. Work out every piece of every chosen track, refusing anything encrypted.
-            struct Plan { let track: Track; let initPiece: Piece?; let pieces: [Piece]; let fmp4: Bool }
+            // 1. Work out every piece of every chosen track.
+            struct Plan { let track: Track; let initPiece: Piece?; let pieces: [Piece]; let keys: [KeyRef]; let fmp4: Bool }
             var plans: [Plan] = []
             for track in [job.video].compactMap({ $0 }) + job.audios {
-                if track.drm.isProtected { throw SnoopError(Self.protectedMessage(track.drm)) }
                 switch track.source {
                 case .hls(let u):
                     let m = try await HLSParser.media(u, ctx)
-                    if m.drm.isProtected { throw SnoopError(Self.protectedMessage(m.drm)) }
+                    if let e = Self.capError(m.drm, keys: m.keys) { throw SnoopError(e) }
                     if m.isLive { throw SnoopError("This is a live stream. SnoopStream saves on-demand videos only.") }
-                    plans.append(Plan(track: track, initPiece: m.initPiece, pieces: m.pieces, fmp4: m.initPiece != nil))
+                    plans.append(Plan(track: track, initPiece: m.initPiece, pieces: m.pieces, keys: m.keys, fmp4: m.initPiece != nil))
                 case .pieces(let initPiece, let pieces):
-                    plans.append(Plan(track: track, initPiece: initPiece, pieces: pieces, fmp4: true))
+                    if let e = Self.capError(track.drm, keys: []) { throw SnoopError(e) }
+                    plans.append(Plan(track: track, initPiece: initPiece, pieces: pieces, keys: [], fmp4: true))
                 }
             }
             guard !plans.isEmpty else { throw SnoopError("Nothing chosen to download.") }
@@ -246,13 +211,13 @@ final class DownloadManager: ObservableObject {
 
                 if let ini = plan.initPiece {
                     let data = try await Net.piece(ini.url, ctx, range: ini.range)
-                    if Downloader.mp4IsEncrypted(data) {
+                    if plan.keys.isEmpty && Downloader.mp4IsEncrypted(data) {
                         throw SnoopError("This stream is encrypted (found in the video data). SnoopStream only saves unencrypted streams.")
                     }
                     try handle.write(contentsOf: data)
                 }
                 let kind = plan.track.kind == .video ? "video" : "audio"
-                try await Downloader.fetchAll(plan.pieces, ctx, into: handle) { bytes in
+                try await Downloader.fetchAll(plan.pieces, keys: plan.keys, ctx, into: handle) { bytes in
                     let (done, saved) = counter.add(bytes)
                     Task { @MainActor in
                         let secs = max(Date().timeIntervalSince(started), 0.5)
