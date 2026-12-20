@@ -1,21 +1,49 @@
-import CryptoKit
+import CommonCrypto
 import Foundation
 
 enum AES128 {
     /// Decrypt an HLS AES-128 MPEG-TS payload. `iv` must be 16 bytes.
+    /// Each 188-byte TS packet: 4-byte header in clear, 184-byte payload AES-128-CBC (no padding).
     static func decryptTS(_ data: Data, key: Data, iv: Data) throws -> Data {
         let packetSize = 188
         guard data.count % packetSize == 0 else { throw SnoopError("TS size isn't a multiple of 188") }
         guard key.count == 16, iv.count == 16 else { throw SnoopError("Bad AES key/IV size") }
-        let symKey = SymmetricKey(data: key)
+
         var out = Data(capacity: data.count)
         var offset = 0
+
         while offset < data.count {
             let header = data.subdata(in: offset..<offset + 4)
             let payload = data.subdata(in: offset + 4..<offset + packetSize)
-            let box = try AES._CBC.decrypt(payload, using: symKey, iv: AES._CBC.IV(iv))
+
+            var decrypted = Data(count: payload.count)
+            var numBytesDecrypted = 0
+
+            let status = decrypted.withUnsafeMutableBytes { decBytes in
+                payload.withUnsafeBytes { payBytes in
+                    key.withUnsafeBytes { keyBytes in
+                        iv.withUnsafeBytes { ivBytes in
+                            CCCrypt(
+                                CCOperation(kCCDecrypt),
+                                CCAlgorithm(kCCAlgorithmAES),
+                                CCOptions(0),  // no padding: 184 is a multiple of 16
+                                keyBytes.baseAddress, key.count,
+                                ivBytes.baseAddress,
+                                payBytes.baseAddress, payload.count,
+                                decBytes.baseAddress, payload.count,
+                                &numBytesDecrypted
+                            )
+                        }
+                    }
+                }
+            }
+
+            guard status == kCCSuccess else {
+                throw SnoopError("AES decrypt failed: \(status)")
+            }
+
             out.append(header)
-            out.append(box)
+            out.append(decrypted.prefix(numBytesDecrypted))
             offset += packetSize
         }
         return out
