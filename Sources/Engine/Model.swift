@@ -77,10 +77,21 @@ enum Net {
 
 enum TrackKind: String, Sendable { case video, audio, subtitle }
 
+/// A key declared by #EXT-X-KEY / #EXT-X-SESSION-KEY.
+struct KeyRef: Sendable, Hashable {
+    var uri: URL?              // raw key URI (identity) or skd:// (FairPlay)
+    var method: String         // "AES-128", "SAMPLE-AES", "SAMPLE-AES-CTR", "NONE"
+    var format: String         // "identity", "com.apple.streamingkeydelivery", ...
+    var iv: Data?              // 16 bytes if IV= present
+    var keyID: String?
+}
+
 /// A piece of a stream, optionally a byte range of a bigger file.
 struct Piece: Sendable {
     let url: URL
     var range: ClosedRange<Int64>? = nil
+    var sequence: Int64 = 0    // HLS media sequence number (for AES-128 IV when IV= absent)
+    var keyIndex: Int? = nil   // index into MediaPlaylist.keys
 }
 
 /// Where a track's data comes from.
@@ -186,5 +197,21 @@ enum DRMSystems {
         if s.contains("f239e769-efa3-4850-9c16-a903c6932efb") { return "Adobe Primetime" }
         if s.contains("urn:mpeg:dash:mp4protection:2011") { return nil } // generic CENC marker, value says scheme
         return "Unknown DRM (\(scheme))"
+    }
+}
+
+extension Data {
+    init?(hexString: String) {
+        let chars = Array(hexString)
+        guard chars.count % 2 == 0 else { return nil }
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(chars.count / 2)
+        var i = 0
+        while i < chars.count {
+            guard let hi = chars[i].hexDigitValue, let lo = chars[i + 1].hexDigitValue else { return nil }
+            bytes.append(UInt8(hi << 4 | lo))
+            i += 2
+        }
+        self.init(bytes)
     }
 }
